@@ -1698,14 +1698,47 @@ public:
 
 		if (func.entry_point != start0)
 		{
-			// Wait for the duplicate
+			// A relocated duplicate can be published by either LLVM or spu_fast.
 			while (!add_loc->compiled)
 			{
-				add_loc->compiled.wait(nullptr);
+				if (add_loc->llvm_compile_state == 3)
+				{
+					return nullptr;
+				}
+
+				add_loc->compiled.wait(nullptr, atomic_wait_timeout{10'000'000});
 			}
 
 			return add_loc->compiled;
 		}
+
+		// Identical programs at the same entry point share this item. Claim it
+		// before creating an LLVM module so cold-boot workers do not compile and
+		// publish the same block concurrently.
+		if (add_loc->llvm_compile_state.compare_and_swap(0, 1) != 0)
+		{
+			while (add_loc->llvm_compile_state == 1)
+			{
+				add_loc->llvm_compile_state.wait(1, atomic_wait_timeout{10'000'000});
+			}
+
+			return add_loc->llvm_compile_state == 2 ? add_loc->compiled.load() : nullptr;
+		}
+
+		struct compile_claim_guard
+		{
+			spu_item* item;
+
+			~compile_claim_guard()
+			{
+				if (item->llvm_compile_state == 1)
+				{
+					item->llvm_compile_state.release(3);
+					item->llvm_compile_state.notify_all();
+					item->compiled.notify_all();
+				}
+			}
+		} claim_guard{add_loc};
 
 		bool add_to_file = false;
 
@@ -4240,6 +4273,10 @@ public:
 					// Testing only
 					added = m_jit.try_add(std::move(_module), m_spurt->get_cache_path() + "llvm/", llvm_error);
 				}
+				else if (!m_spurt->get_obj_cache_path().empty())
+				{
+					added = m_jit.try_add(std::move(_module), m_spurt->get_obj_cache_path(), llvm_error);
+				}
 				else
 				{
 					added = m_jit.try_add(std::move(_module), llvm_error);
@@ -4262,6 +4299,10 @@ public:
 					// Testing only
 					m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 				}
+				else if (!m_spurt->get_obj_cache_path().empty())
+				{
+					m_jit.add(std::move(_module), m_spurt->get_obj_cache_path());
+				}
 				else
 				{
 					m_jit.add(std::move(_module));
@@ -4274,6 +4315,10 @@ public:
 			{
 				// Testing only
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
+			}
+			else if (!m_spurt->get_obj_cache_path().empty())
+			{
+				m_jit.add(std::move(_module), m_spurt->get_obj_cache_path());
 			}
 			else
 			{
@@ -4301,10 +4346,17 @@ public:
 				}
 			}
 
+			// The function is already published and usable; only this trampoline
+			// rebuild attempt failed. Do not permanently fail duplicate waiters.
+			add_loc->llvm_compile_state.release(2);
+			add_loc->llvm_compile_state.notify_all();
+			add_loc->compiled.notify_all();
 			return nullptr;
 		}
 
 		add_loc->compiled.notify_all();
+		add_loc->llvm_compile_state.release(2);
+		add_loc->llvm_compile_state.notify_all();
 
 		if (g_cfg.core.spu_debug)
 		{
@@ -4729,6 +4781,10 @@ public:
 		{
 			// Testing only
 			m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
+		}
+		else if (!m_spurt->get_obj_cache_path().empty())
+		{
+			m_jit.add(std::move(_module), m_spurt->get_obj_cache_path());
 		}
 		else
 		{
