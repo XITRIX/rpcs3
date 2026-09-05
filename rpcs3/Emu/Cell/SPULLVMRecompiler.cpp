@@ -63,6 +63,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 
 #ifdef ARCH_ARM64
 #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
+#include "Emu/CPU/Backends/AArch64/SPUChecksum.h"
 
 namespace
 {
@@ -2415,7 +2416,15 @@ public:
 				}
 
 #ifdef ARCH_ARM64
-				constexpr u32 checksum_states = states;
+				std::array<llvm::Value*, states> differences;
+				for (u32 bank = 0; bank < states; bank++)
+				{
+					const auto constant = ConstantDataVector::get(m_context, llvm::ArrayRef(expected[bank].data(), lanes));
+					differences[bank] = m_ir->CreateXor(accumulators[bank], constant);
+				}
+
+				const auto cond = aarch64::spu_checksum_mismatch(*m_ir, differences);
+				m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
 #else
 				accumulators[0] = m_ir->CreateAdd(accumulators[0], accumulators[1]);
 
@@ -2425,7 +2434,6 @@ public:
 				}
 
 				constexpr u32 checksum_states = 1;
-#endif
 				llvm::Value* difference = nullptr;
 
 				for (u32 bank = 0; bank < checksum_states; bank++)
@@ -2441,6 +2449,7 @@ public:
 
 				// Compare result with zero
 				m_ir->CreateCondBr(m_ir->CreateICmpNE(difference, m_ir->getInt64(0)), label_diff, label_body, m_md_unlikely);
+#endif
 			}
 #ifdef ARCH_ARM64
 			else
