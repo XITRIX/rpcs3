@@ -24,6 +24,7 @@ template <typename T> struct atomic_t
 {
     std::atomic<T> value{};
     T load() const { return value.load(); }
+    T observe() const { return value.load(std::memory_order_relaxed); }
     operator T() const { return load(); }
     bool compare_exchange(T& expected, T desired)
     {
